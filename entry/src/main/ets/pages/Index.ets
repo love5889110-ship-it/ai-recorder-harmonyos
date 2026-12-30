@@ -41,6 +41,7 @@ struct Index {
   @State isLoadingServer: boolean = false;
   @State showServerSettings: boolean = false;
 
+  private recordingListVersion: number = 0;
   private uploadManager: UploadManager | null = null;
   private context: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
 
@@ -51,6 +52,10 @@ struct Index {
     if (svc) {
       AppStorage.set<string>('recorderState', svc.getState() as string);
     }
+  }
+
+  aboutToDisappear(): void {
+    this.recordingListVersion++;
   }
 
   onPageShow() {
@@ -81,17 +86,23 @@ struct Index {
     } catch {}
   }
 
-  private async loadRecordingList() {
+  private async loadRecordingList(): Promise<void> {
+    const version: number = ++this.recordingListVersion;
+    const previousList: RecordingItem[] = this.recordingList;
     const dir = this.context.filesDir + '/recordings';
     const items: RecordingItem[] = [];
     try {
-      const dateDirs = fileIo.listFileSync(dir).sort().reverse();
+      const dateDirs: string[] = (await fileIo.listFile(dir)).sort().reverse();
       for (const d of dateDirs.slice(0, 7)) {
+        if (version !== this.recordingListVersion) return;
         const dirPath = `${dir}/${d}`;
-        const files = fileIo.listFileSync(dirPath).sort().reverse();
+        const files: string[] = (await fileIo.listFile(dirPath)).sort().reverse();
         for (const f of files) {
           if (!f.endsWith('.m4a') && !f.endsWith('.wav')) continue;
-          const uploaded = (() => { try { fileIo.accessSync(`${dirPath}/${f}.uploaded`); return true; } catch { return false; } })();
+          if (version !== this.recordingListVersion) return;
+          const path: string = `${dirPath}/${f}`;
+          let uploaded: boolean = false;
+          try { uploaded = await fileIo.access(path + '.uploaded'); } catch {}
 
           // 从文件名（毫秒时间戳）解析时间
           const tsMs = parseInt(f.replace(/\.\w+$/, ''));
@@ -101,35 +112,38 @@ struct Index {
           })();
 
           // 读 .meta.json 获取时长；没有则用文件大小估算（64kbps ≈ 8000 bytes/s）
-          let duration = 0;
+          let duration: number = 0;
           try {
-            const metaPath = `${dirPath}/${f}.meta.json`;
-            fileIo.accessSync(metaPath);
-            const mf = fileIo.openSync(metaPath, fileIo.OpenMode.READ_ONLY);
-            const buf = new ArrayBuffer(512);
-            const bytesRead = fileIo.readSync(mf.fd, buf);
-            fileIo.closeSync(mf.fd);
+            const buf: ArrayBuffer = new ArrayBuffer(512);
+            let bytesRead: number = 0;
+            const mf: fileIo.File = await fileIo.open(path + '.meta.json', fileIo.OpenMode.READ_ONLY);
+            try {
+              bytesRead = await fileIo.read(mf.fd, buf);
+            } finally {
+              await fileIo.close(mf.fd);
+            }
             const text = String.fromCharCode(...new Uint8Array(buf, 0, bytesRead));
             const meta = JSON.parse(text) as Record<string, number>;
             duration = meta['duration_sec'] ?? 0;
           } catch {}
-          if (duration === 0) {
-            try {
-              const stat = fileIo.statSync(`${dirPath}/${f}`);
-              duration = Math.floor(stat.size / 8000); // 64kbps 估算
-            } catch {}
-          }
-
-          let fileSizeKB = 0;
+          let fileSizeKB: number = 0;
           try {
-            const stat = fileIo.statSync(`${dirPath}/${f}`);
-            fileSizeKB = Math.floor(stat.size / 1024);
+            const size: number = (await fileIo.stat(path)).size;
+            if (duration === 0) duration = Math.floor(size / 8000);
+            fileSizeKB = Math.floor(size / 1024);
           } catch {}
 
-          items.push({ name: f, date: d, uploaded, path: `${dirPath}/${f}`, timeStr, duration, fileSizeKB, selected: false });
+          const item: RecordingItem = { name: f, date: d, uploaded, path, timeStr, duration, fileSizeKB, selected: false };
+          items.push(item);
         }
       }
     } catch {}
+    if (version !== this.recordingListVersion) return;
+    // 刷新期间用户可能又勾选了录音。
+    if (this.recordingList !== previousList) {
+      const selectedPaths: Set<string> = new Set<string>(this.recordingList.filter(i => i.selected).map(i => i.path));
+      for (const item of items) item.selected = selectedPaths.has(item.path);
+    }
     this.recordingList = items;
     this.todayCount = items.filter(i => i.date === this.getTodayStr()).length;
   }
